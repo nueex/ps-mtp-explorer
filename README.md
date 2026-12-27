@@ -106,6 +106,17 @@ Use **Options → New Folder** to create a destination folder. For internal stor
 
 Use **Properties** to inspect a file's size, full path and available metadata.
 
+## Merge split packages
+
+Large files that arrive as sequential parts (for example `game.pkg.part001`, `game.pkg.part002`, ...) can be joined back into one file directly on the console, without moving them to a PC first.
+
+1. Put all parts in one folder and open it. Parts must share a name prefix, such as `name.part001`, `name.part002`, `name.part003`.
+2. Highlight one part, or select several parts with **Square**, then open **Options** and choose **Merge Parts** (multi-select: **Merge selected**).
+3. Review the dialog. It lists the detected group, the output name, the total size and the free space, then confirm with **X**.
+
+The parts are joined in order into `<name>.pkg` inside the same folder, with the same progress dialog used for transfers. **Circle** cancels safely and the partial output is removed. If a `.sha256` or `.md5` sidecar sits next to the parts, the joined result is verified against it after the merge; without a sidecar, the joined size is checked. The completion dialog offers to delete the original parts, and the whole run is logged with timestamps to `/data/merge_manager.log`.
+
+
 ## Install PKG from Phone to PS4
 
 Highlight a `.pkg`, press **X** and confirm **Install**. The app supports direct PKG installation from your Android phone, USB drive or internal HDD.
