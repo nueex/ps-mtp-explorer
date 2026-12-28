@@ -34,6 +34,7 @@
 #include "psmtp/navigator.h"
 #include "copy_file.h"
 #include "file_ops.h"
+#include "merge.h"
 #include "storage_space.h"
 #include "process_access.h"
 #include "psmtp/device_watch.h"
@@ -126,6 +127,7 @@ static void transfer_warning(int);
 static int rename_available(void);
 static int paste_available(void);
 static void new_folder(void);
+static void merge_action(void);
 static void archive_selection(int);
 static int capture_selection(psmtp_op_ref *);
 static int multi_marked(size_t);
@@ -941,6 +943,7 @@ static void explorer_menu(int settings) {
                 else if(menu.index==PSMTP_MENU_DELETE)file_action(3);
                 else if(menu.index==PSMTP_MENU_PROPERTIES)properties();
                 else if(menu.index==PSMTP_MENU_EXTRACT || menu.index==PSMTP_MENU_COMPRESS)archive_selection(menu.index==PSMTP_MENU_EXTRACT);
+                else if(menu.index==PSMTP_MENU_MERGE)merge_action();
             break;
         }
         sceKernelUsleep(1000);
@@ -1333,6 +1336,155 @@ static int confirm_action(const char *title,const char *message){
     }
 }
 
+/* ------------------------------------------------------------------ merge */
+static int wait_for_key_release(uint32_t mask);
+typedef struct { psmtp_merge_job job; } merge_work;
+static int merge_work_cancelled(void *user) {return psmtp_work_cancelled((psmtp_work *)user);}
+static int merge_background(void *v,psmtp_work *w) {
+    merge_work *t=v;
+    t->job.progress=psmtp_work_progress;t->job.progress_user=w;
+    t->job.cancelled=merge_work_cancelled;t->job.cancelled_user=w;
+    return psmtp_merge_run(&t->job,psmtp_work_log(w));
+}
+static int merge_group_from_marked(psmtp_merge_group *g) {
+    size_t i,count=0;
+    memset(g,0,sizeof(*g));
+    for(i=0;i<app.marked_count && count<PSMTP_MERGE_MAX_PARTS;++i) {
+        const psmtp_op_ref *ref=&app.marked[i];
+        char base[PSMTP_MERGE_PATH];uint64_t index=0;
+        psmtp_merge_part *part;const char *slash;
+        if(ref->folder || !ref->path[0]) continue;
+        part=&g->parts[count];
+        strcpy(part->name,ref->name);strcpy(part->path,ref->path);
+        part->bytes=ref->native.st_size<0?0:(uint64_t)ref->native.st_size;
+        part->ordered=psmtp_merge_part_base(ref->name,base,sizeof(base),&index);
+        part->index=part->ordered?index:0;
+        g->total+=part->bytes;++count;
+        if(!g->dir[0]) {
+            slash=strrchr(ref->path,'/');
+            if(slash && slash>ref->path && (size_t)(slash-ref->path)<PSMTP_MERGE_PATH) {
+                memcpy(g->dir,ref->path,(size_t)(slash-ref->path));
+                g->dir[slash-ref->path]=0;
+            }
+        }
+    }
+    g->count=count;
+    if(count<2) return 0;
+    for(i=0;i<count;++i)
+        if(g->parts[i].ordered) {
+            char base[PSMTP_MERGE_PATH];uint64_t index;
+            if(psmtp_merge_part_base(g->parts[i].name,base,sizeof(base),&index) && base[0])
+                snprintf(g->base,sizeof(g->base),"%s",base);
+            break;
+        }
+    psmtp_merge_group_sort(g);
+    return 1;
+}
+static void merge_action(void) {
+    char dir[PSMTP_LOCAL_PATH],out[PSMTP_MERGE_PATH],hex[80],text[900];
+    char sizebuf[32],freebuf[32];
+    psmtp_merge_scan *scan=NULL;psmtp_merge_group *g=NULL,*marked_group=NULL,*owner=NULL;
+    merge_work *task=NULL;copy_ui ui={0};
+    int rc=0,algo=PSMTP_MERGE_HASH_SHA256,sidecar,usb,have_free=0;
+    uint64_t avail=0,block=0;
+    if(app.copying){strcpy(app.status,"A transfer is already running.");return;}
+    if(app.view!=PSMTP_VIEW_LOCAL || !app.local_current || !app.local_current->path[0]) {
+        notice_dialog("Merge parts","Open a folder on internal storage or USB first.");
+        return;
+    }
+    strcpy(dir,app.local_current->path);
+    scan=calloc(1,sizeof(*scan));marked_group=calloc(1,sizeof(*marked_group));
+    if(!scan || !marked_group){strcpy(app.status,"Not enough memory for the merge scan.");goto done;}
+    if(app.multi_mode && app.marked_count>=2 && merge_group_from_marked(marked_group))
+        g=marked_group;
+    else {
+        marked_group[0].count=0;
+        if(psmtp_merge_find(dir,scan,app.stream) && !scan->count) {
+            notice_dialog("Merge parts","Could not read this folder.");
+            goto done;
+        }
+        if(!scan->count && strcmp(dir,"/data/for-ex") &&
+           !psmtp_merge_find("/data/for-ex",scan,app.stream) && scan->count)
+            strcpy(dir,"/data/for-ex");
+        if(!scan->count) {
+            notice_dialog("Merge parts","No split parts found in this folder.\nSupported names: file.part001, file.001, file_01.");
+            goto done;
+        }
+        g=&scan->groups[0];
+    }
+    owner=g==marked_group?marked_group:NULL;
+    if(psmtp_merge_output(g,out,sizeof(out))) {
+        notice_dialog("Merge parts","The output path is too long.");
+        goto done;
+    }
+    sidecar=psmtp_merge_sidecar(g,&algo,hex,sizeof(hex),app.stream);
+    usb=!strncmp(dir,"/mnt/usb",8);(void)usb;
+    have_free=!psmtp_native_space("/",dir,&avail,&block,app.stream);
+    psmtp_ui_size(sizebuf,sizeof(sizebuf),g->total);
+    if(have_free)psmtp_ui_size(freebuf,sizeof(freebuf),avail);else strcpy(freebuf,"?");
+    if(have_free && g->total>avail) {
+        char need[32];psmtp_ui_size(need,sizeof(need),g->total);
+        fprintf(app.stream,"stage=merge-blocked need=%s available=%s\n",need,freebuf);
+        notice_dialog("Merge parts","Not enough free space at the destination.\nThe merge was blocked before it started.");
+        goto done;
+    }
+    snprintf(text,sizeof(text),
+        "Join %zu parts (%s) into one file?\n\nFolder: %s\nOutput: %s\nTotal size: %s   Free: %s\n\n%s%s",
+        g->count,sizebuf,dir,out,sizebuf,freebuf,
+        sidecar?"Integrity: the result is verified against a sidecar hash.":"No sidecar hash found: only the joined size is verified.",
+        access(out,F_OK)?"":"\nThe output file already exists and will be replaced.");
+    if(!confirm_action("Merge parts",text)) goto done;
+    /* The confirm dialog accepted Cross; release it before the worker starts
+     * or its first cancel check would immediately abort the job. */
+    (void)psmtp_screen_buttons();
+    wait_for_key_release(ORBIS_PAD_BUTTON_CROSS|ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS);
+    task=calloc(1,sizeof(*task));
+    if(!task){strcpy(app.status,"Not enough memory for the merge job.");goto done;}
+    task->job.group=g;
+    snprintf(task->job.output,sizeof(task->job.output),"%s",out);
+    task->job.algo=algo;task->job.has_sidecar=sidecar;
+    snprintf(task->job.expected,sizeof(task->job.expected),"%s",hex);
+    app.copying=1;app.progress_hidden=0;preview_quiet();
+    /* Progress uses the transfer overlay (copy_mode==2), like run_operation. */
+    ui.panel.view=PSMTP_VIEW_PHONE;ui.panel.operation=1;ui.panel.action=0;ui.panel.copy_mode=2;
+    ui.panel.name=g->base[0]?g->base:"merge";
+    ui.panel.files=g->count;ui.panel.source_total=g->total;ui.panel.destination=out;
+    psmtp_merge_note(app.stream,"dispatch: work-start parts=%zu total=%llu output=%s",
+        g->count,(unsigned long long)g->total,out);
+    rc=background_call(&ui,merge_background,task,NULL,operation_progress,1);
+    app.copying=0;copy_checkpoint();
+    psmtp_merge_note(app.stream,"dispatch: rc=%d stage=%s errno=%d verified=%d",
+        rc,task->job.stage?task->job.stage:"-",task->job.rc_errno,task->job.verified);
+    if(rc==MTP_CANCELLED)
+        snprintf(app.status,sizeof(app.status),"Merge cancelled; the partial output was removed.");
+    else if(rc==MTP_STATE)
+        strcpy(app.status,"Merge could not start: another job is active. Try again in a moment.");
+    else if(rc==MTP_IO)
+        strcpy(app.status,"Merge could not start: the worker thread could not be created.");
+    else if(rc)
+        snprintf(app.status,sizeof(app.status),"Merge failed (stage %s, error %d); the partial output was removed.",task->job.stage?task->job.stage:"?",rc);
+    else if(task->job.has_sidecar && !task->job.verified)
+        strcpy(app.status,"Merge finished, but the integrity check FAILED.");
+    else if(task->job.has_sidecar)
+        strcpy(app.status,"Merge finished; integrity verified.");
+    else
+        strcpy(app.status,"Merge finished.");
+    reload_local();
+    fprintf(app.stream,"stage=merge-action status=%d parts=%zu bytes=%llu verified=%d output=%s\n",
+        rc,g->count,(unsigned long long)g->total,task->job.verified,out);
+    if(!rc) {
+        snprintf(text,sizeof(text),
+            "Output:\n%s\n\nTotal: %s\n\n%s:\n%.64s\n\nDelete the %zu original parts now?",
+            out,sizebuf,algo==PSMTP_MERGE_HASH_MD5?"MD5":"SHA-256",task->job.digest_hex,g->count);
+        if(confirm_action(task->job.has_sidecar?(task->job.verified?"Integrity PASS":"Integrity FAIL"):"Merge complete",text)) {
+            psmtp_merge_cleanup(&task->job,app.stream,app.status,sizeof(app.status));
+            reload_local();
+        }
+    }
+done:
+    free(scan);free(marked_group);free(task);
+    (void)owner;
+}
 static int viewer_keyboard_pump(void *unused){
     (void)unused;
     return psmtp_ps4_exit_pending() || psmtp_screen_error() || !psmtp_screen_pad_connected();
@@ -1996,6 +2148,7 @@ static void batch_action(size_t action){
         if(app.phone_current && !app.phone_current->client->poisoned){app.phone_dirty=0;(void)mtp_nav_refresh(app.phone_current);}
         else reload_local();
     }else if(action==PSMTP_BATCH_COMPRESS)archive_sources(app.marked,app.marked_count,0);
+    else if(action==PSMTP_BATCH_MERGE)merge_action();
 }
 
 static void paste_clipboard(mtp_client *client,const psmtp_location *destination,const char *path){
